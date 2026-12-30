@@ -1,0 +1,44 @@
+{
+  "profiles": {
+    "quick": {"family":"sol", "effort":"low"},
+    "normal": {"family":"astra", "effort":"medium"},
+    "deep": {"family":"astra", "effort":"high"}
+  },
+  "send_private_to_jev": true,
+  "projects": {
+    "site": {
+      "label":"Сайт", "path":"", "write":true, "private":false,
+      "description":"Разработка и SEO сайта строительной компании, код, каталог проектов домов.",
+      "keywords":["сайт","example.com","seo","сео","индексац","sitemap","метатег","мета-тег","метаописан","robots.txt","верстк","поисков","лендинг","search console","вебмастер"],
+      "topics":{"seo":["seo","сео","индексац","sitemap","метатег","мета-тег","метаописан","robots.txt","search console","вебмастер"],"forms":["заявк","форму","формы","спам"]},
+      "reuse_hours":{"seo":48}
+    },
+    "avito": {
+      "label":"Авито", "path":"", "write":true, "private":false,
+      "description":"Объявления, статистика размещений и автовыгрузка на Авито.",
+      "keywords":["авито","avito","объявлен","автовыгруз","цена просмотра"],
+      "topics":{"ads":["объявлен","текст","заголов"],"feed":["выгруз","автовыгруз","фид","xml"]},
+      "reuse_hours":{"ads":12}
+    },
+    "money": {
+      "label":"Личные финансы", "path":"", "write":false, "private":true,
+      "description":"Личный журнал трат и поступлений.",
+      "keywords":["расход","с карты","на карту","наличк","наличн","потрат","остаток на","траты","бюджет на месяц","личные финанс"],
+      "topics":{"ledger":["расход","с карты","на карту","наличк","наличн","потрат","траты"]},
+      "reuse_hours":{"ledger":168}
+    },
+    "blender": {
+      "label":"Blender · 3D", "path":"", "write":true, "private":false,
+      "description":"Моделирование, рендеры и чертежи для визуализации домов в Blender.",
+      "keywords":["blender","блендер","рендер","3d","3д","визуализац","чертеж",".blend"],
+      "topics":{"renders":["рендер","визуализац"],"model":["модель","чертеж"]},
+      "reuse_hours":{}
+    },
+    "docs": {
+      "label":"Документы", "path":"", "write":false, "private":true,
+      "description":"Документы по объектам ИЖС, договоры и сопровождение регистрации.",
+      "keywords":["кадастр","росреестр","егрн","мфц","техплан","регистраци","договор","уведомлен","пкум","домклик","дкп"],
+      "topics":{}, "reuse_hours":{}
+    }
+  }
+}
