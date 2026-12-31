@@ -224,12 +224,16 @@ def process(msg):
     if len(text)>24000:
         return "Слишком длинный запрос. Максимум 24 000 символов."
     try:
-        data=json.dumps({"prompt":text},ensure_ascii=False).encode()
-        if len(data)<=r.MAX and r.submit(data):
-            return "Передано Router. Ход в исходном чате остановлен. Результат откроется в целевом чате."
+        decision=r.submit_desktop(text)
+    except Stop as exc:
+        return str(exc)
     except OSError:
-        pass
-    return "Router недоступен или очередь заполнена. Проверьте serve. Для повтора откройте новый чат."
+        return "Router недоступен или очередь заполнена. Проверьте serve. Для повтора откройте новый чат."
+    if decision=="here":
+        return
+    if decision=="queued":
+        return "Передано Router. Проект выбран. После успешного выполнения Router откроет целевой чат."
+    return "Router остановил запуск. "+decision
 
 def main():
     os.umask(0o077)

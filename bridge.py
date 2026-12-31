@@ -12,9 +12,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from policy import Stop, visible_to_jev
 
 GO="https://opencode.ai/inference/go/systemone/v1/systemone"
+APPROVALS={"approvalPolicy":"on-request","approvalsReviewer":"user"}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
@@ -83,7 +85,7 @@ def safe_print(s):
 def setup_params(path,model,mode,tid=None):
     if mode not in ("read-only","workspace-write"):
         raise Stop("Неизвестный режим.")
-    params={"model":model,"cwd":str(path),"sandbox":mode,"approvalPolicy":"never"}
+    params={"model":model,"cwd":str(path),"sandbox":mode,**APPROVALS}
     if tid:
         params["threadId"]=checked_id(tid)
     return params
@@ -97,7 +99,7 @@ def turn_params(path,model,effort,mode,tid,prompt):
     else:
         raise Stop("Неизвестный режим.")
     return {"threadId":checked_id(tid),"model":model,"effort":effort,"cwd":str(path),
-            "approvalPolicy":"never","sandboxPolicy":sandbox,"input":[{"type":"text","text":prompt}]}
+            **APPROVALS,"sandboxPolicy":sandbox,"input":[{"type":"text","text":prompt}]}
 
 def verify_thread(thread,path,tid):
     if checked_id(thread.get("id"))!=tid or not thread.get("cwd") or Path(thread["cwd"]).resolve()!=path:
@@ -118,9 +120,120 @@ def denial(msg):
         response["error"]={"code":-32601,"message":"Unsupported by local router. Request denied."}
     return response
 
+def requests_network(profile):
+    network=profile.get("network") if isinstance(profile,dict) else None
+    return isinstance(network,dict) and network.get("enabled") is True
+
+def command_prompt(p):
+    choices=p.get("availableDecisions")
+    if p.get("kind","command")!="command":
+        return None
+    if choices is not None and (not isinstance(choices,list) or "accept" not in choices):
+        return None
+    # An "accept" decision cannot grant just a subset of command permissions.
+    extra=p.get("additionalPermissions")
+    if extra is not None:
+        if not isinstance(extra,dict) or extra.get("fileSystem") is not None or set(extra)-{"fileSystem","network"}:
+            return None
+        if extra.get("network") is not None and not requests_network(extra):
+            return None
+    net=p.get("networkApprovalContext")
+    if net is not None:
+        if not isinstance(net,dict) or not all(isinstance(net.get(k),str) and net[k].strip()
+                                               for k in ("host","protocol")):
+            return None
+        return ("Разрешить ожидающие подключения к этому адресу без сохранения правила?",
+                "Адрес • "+net["protocol"]+"://"+net["host"])
+    command=p.get("command")
+    if not isinstance(command,str) or not command.strip():
+        return None
+    warning=("Разрешить этой команде доступ к сети?" if requests_network(extra) else
+             "Разрешить эту команду один раз? Она может выйти из песочницы, получить доступ к сети "
+             "и изменить файлы даже в режиме чтения.")
+    return warning,"Команда\n"+command
+
+def approval_response(msg,tid,turn,confirm):
+    """Only the current turn may prompt. Never save a rule or grant file permissions."""
+    p=msg.get("params")
+    if (not confirm or not isinstance(p,dict) or p.get("threadId")!=tid
+        or p.get("turnId")!=turn or not p.get("itemId")):
+        return denial(msg)
+    if msg["method"]=="item/permissions/requestApproval":
+        if not requests_network(p.get("permissions")):
+            return denial(msg)
+        warning="Разрешить доступ к сети для всех команд до конца текущего хода? Права на файлы останутся прежними."
+        result={"permissions":{"network":{"enabled":True}},"scope":"turn"}
+        action=""
+    elif msg["method"]=="item/commandExecution/requestApproval":
+        prompt=command_prompt(p)
+        if not prompt:
+            return denial(msg)
+        warning,action=prompt
+        result={"decision":"accept"}
+    else:
+        return denial(msg)
+    details=[]
+    for label,key in (("Рабочая папка","cwd"),("Причина от Codex","reason")):
+        value=p.get(key)
+        if value:
+            if not isinstance(value,str):
+                return denial(msg)
+            details.append(label+" • "+value.replace("\n"," "))
+    if action:
+        details.append(action)
+    text="\n\n".join(details)
+    if safe_print(text)!=text or "\r" in text or not confirm(warning,text):
+        return denial(msg)
+    return {"id":msg["id"],"result":result}
+
+class ChatSettingsMismatch(Stop):
+    pass
+
+class QueueUnconfirmed(Stop):
+    pass
+
+def compatible_settings(info,path,mode):
+    """Queue submissions inherit the writer's settings. Check the last saved snapshot."""
+    try:
+        log=Path(info["path"]).resolve()
+        home=Path(os.environ.get("CODEX_HOME") or Path.home()/".codex").expanduser()
+        if not log.is_relative_to((home/"sessions").resolve()) or not log.name.endswith(info["id"]+".jsonl"):
+            return False
+        settings=None
+        with log.open("rb") as stream:
+            for line in stream:
+                if b'"turn_context"' not in line and b'"thread_settings_applied"' not in line:
+                    continue
+                entry=json.loads(line)
+                payload=entry["payload"]
+                if entry["type"]=="turn_context":
+                    settings=payload
+                elif entry["type"]=="event_msg" and payload.get("type")=="thread_settings_applied":
+                    settings=payload["thread_settings"]
+        if not settings or Path(settings["cwd"]).resolve()!=path:
+            return False
+        profile=settings["permission_profile"]
+        fs=profile["file_system"]
+        if (settings["approval_policy"]!="on-request" or settings["approvals_reviewer"]!="user"
+            or profile["type"]!="managed" or profile["network"]!="restricted" or fs["type"]!="restricted"):
+            return False
+        writable=False
+        for rule in fs["entries"]:
+            if rule["access"]=="write":
+                if rule["path"]!={"type":"path","path":str(path)}:
+                    return False
+                writable=True
+            elif rule["access"] not in ("read","none"):
+                return False
+        return mode==("workspace-write" if writable else "read-only")
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return False
+
 class Codex:
-    def __init__(self,path):
+    def __init__(self,path,confirm=None,on_queued=None):
         self.path=path
+        self.confirm=confirm
+        self.on_queued=on_queued
         self.seq=0
         self.queue=queue.Queue()
         self.pending=[]
@@ -175,17 +288,13 @@ class Codex:
         self.p.stdin.flush()
 
     def receive(self,deadline):
-        while True:
-            try:
-                m=self.queue.get(timeout=max(0,deadline-time.monotonic()))
-            except queue.Empty:
-                raise Stop("Тайм-аут App Server. Проверьте чат до повтора.")
-            if m is None:
-                raise Stop("App Server закрыл соединение. Проверьте CLI, вход и состояние чата.")
-            if "method" in m and "id" in m:
-                self.send(denial(m))
-                continue
-            return m
+        try:
+            m=self.queue.get(timeout=max(0,deadline-time.monotonic()))
+        except queue.Empty:
+            raise Stop("Тайм-аут App Server. Проверьте чат до повтора.")
+        if m is None:
+            raise Stop("App Server закрыл соединение. Проверьте CLI, вход и состояние чата.")
+        return m
 
     def call(self,method,params):
         self.seq+=1
@@ -193,6 +302,14 @@ class Codex:
         deadline=time.monotonic()+60
         while True:
             msg=self.receive(deadline)
+            if "method" in msg and "id" in msg:
+                # Requests can arrive before turn/start returns its turn id.
+                if method=="turn/start" and msg["method"] in (
+                        "item/commandExecution/requestApproval","item/permissions/requestApproval"):
+                    self.pending.append(msg)
+                else:
+                    self.send(denial(msg))
+                continue
             if msg.get("id")==self.seq:
                 if "error" in msg:
                     raise Stop(method+" • "+safe_print(msg["error"].get("message","Ошибка RPC"))[:450])
@@ -231,7 +348,13 @@ class Codex:
         settings=setup_params(self.path,model,plan.mode,tid)
         if project_id and not tid:
             settings["projectId"]=project_id
-        reply=self.call("thread/resume" if tid else "thread/start",settings)
+        try:
+            reply=self.call("thread/resume" if tid else "thread/start",settings)
+        except Stop as exc:
+            # Only a definitive refusal before turn/start is safe to redirect.
+            if not tid or str(exc)!=f"thread/resume • thread {tid} already has an active writer":
+                raise
+            return self.queue_existing(plan,tid,project_id)
         new_id=checked_id(reply["thread"]["id"])
         verify_thread(reply["thread"],self.path,tid or new_id)
         assigned=reply["thread"].get("projectId")
@@ -239,7 +362,8 @@ class Codex:
             raise Stop("Сервер выбрал другой проект Codex. Сообщение не отправлено.")
         expected="readOnly" if plan.mode=="read-only" else "workspaceWrite"
         if (reply["model"]!=model or reply["sandbox"]["type"]!=expected
-            or reply["approvalPolicy"]!="never" or Path(reply["cwd"]).resolve()!=self.path):
+            or reply["sandbox"].get("networkAccess",False) is not False
+            or any(reply.get(k)!=v for k,v in APPROVALS.items()) or Path(reply["cwd"]).resolve()!=self.path):
             raise Stop("Сервер изменил модель, права или папку. Сообщение не отправлено.")
         print("Локальный чат • "+chat_link(new_id),flush=True)
         args=turn_params(self.path,model,effort,plan.mode,new_id,plan.prompt)
@@ -255,10 +379,55 @@ class Codex:
             raise
         return new_id
 
+    def queue_existing(self,plan,tid,project_id):
+        info=self.check(tid)
+        if project_id and info.get("projectId") not in (None,project_id):
+            raise Stop("Чат относится к другому проекту. Сообщение не отправлено.")
+        if not compatible_settings(info,self.path,plan.mode):
+            raise ChatSettingsMismatch("Права открытого чата не совпадают с задачей или не установлены. Сообщение не отправлено.")
+        client_id=str(uuid.uuid4())
+        params={"threadId":tid,"clientUserMessageId":client_id,"input":[{"type":"text","text":plan.prompt}]}
+        try:
+            result=self.call("thread/queue/add",params)["queuedSubmission"]
+            if result["clientUserMessageId"]!=client_id or not result["id"]:
+                raise ValueError()
+            print("Задача в очереди открытого чата • "+chat_link(tid),flush=True)
+            if self.on_queued:
+                self.on_queued(tid)
+            turn=self.wait_queued(tid,client_id)
+        except (Stop,OSError,KeyError,TypeError,ValueError) as exc:
+            raise QueueUnconfirmed("Проверьте очередь и ответ в открытом чате перед повтором.") from exc
+        if turn["status"]!="completed":
+            raise Stop("Задача в открытом чате не завершена • "+safe_print(turn["status"]))
+        for item in turn["items"]:
+            if item.get("type")=="agentMessage":
+                print(safe_print(item.get("text","")),flush=True)
+        return tid
+
+    def wait_queued(self,tid,client_id):
+        # The other process owns approvals, cancellation and live events.
+        deadline=time.monotonic()+60
+        started=False
+        while time.monotonic()<deadline:
+            turns=self.call("thread/turns/list",{"threadId":tid,"limit":5,"deferImages":True})["data"]
+            for turn in turns:
+                if any(i.get("type")=="userMessage" and i.get("clientId")==client_id for i in turn["items"]):
+                    if turn["status"] in ("completed","failed","interrupted"):
+                        return turn
+                    if not started:
+                        started=True
+                        deadline=time.monotonic()+3600
+                    break
+            time.sleep(2)
+        raise Stop("Нет подтверждения завершения хода.")
+
     def finish(self,tid,turn):
         deadline=time.monotonic()+3600
         while True:
             m=self.pending.pop(0) if self.pending else self.receive(deadline)
+            if "method" in m and "id" in m:
+                self.send(approval_response(m,tid,turn,self.confirm))
+                continue
             p=m.get("params",{})
             if p.get("threadId")!=tid:
                 continue

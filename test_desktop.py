@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import desktop as d
@@ -25,7 +27,7 @@ class NewChat(unittest.TestCase):
         stack.enter_context(patch.object(r,"CFG",self.home/"projects.json"))
         stack.enter_context(patch.object(d,"CODEX",self.root/".codex"))
         stack.enter_context(patch.dict(os.environ,{"CODEX_ROUTER_CHILD":""}))
-        self.submit=stack.enter_context(patch.object(r,"submit",return_value=True))
+        self.submit=stack.enter_context(patch.object(r,"submit_desktop",return_value="queued"))
         self.config=r.load(r.EXAMPLE)
         r.save(r.CFG,self.config)
         r.save(d.store(),{"mode":"active","rule":d.shape(self.chat),"entries":d.entries()})
@@ -45,6 +47,18 @@ class NewChat(unittest.TestCase):
         self.assertIsNone(self.prompt(turn="t2"))
         self.assertEqual(self.submit.call_count,1)
         self.assertNotIn("тест сайта",(self.home/"sessions.json").read_text())
+
+    def test_general_stays_in_chat(self):
+        self.submit.return_value="here"
+        self.start()
+        self.assertIsNone(self.prompt("Как подключить API ключ OpenCode Go к Codex?"))
+        self.assertIsNone(self.prompt("Проверь сайт",turn="t2"))
+        self.submit.assert_called_once()
+
+    def test_explain_stop_in_chat(self):
+        self.submit.return_value="Нет однозначного проекта. Укажите @проект."
+        self.start()
+        self.assertIn("@проект",self.prompt("Авито и сайт"))
 
     def test_old_chat_unaffected(self):
         self.assertIsNone(self.prompt())
@@ -140,6 +154,96 @@ class NewChat(unittest.TestCase):
             with self.assertRaises((ValueError,Stop)):
                 d.connect()
             self.assertEqual(d.hooks().read_text(),data)
+
+class Handoff(unittest.TestCase):
+    """Exercise both real FIFOs. No account or running service needed."""
+    def setUp(self):
+        stack=contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        home=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(r,"HOME",home))
+        stack.enter_context(patch.object(r,"PIPE",home/"in.fifo"))
+        cfg=dict(r.load(r.EXAMPLE),send_private_to_jev=False)
+        cfg["projects"]["avito"]["path"]=str(home/"avito")
+        (home/"avito").mkdir()
+        self.cfg=cfg
+        stack.enter_context(patch.object(r,"routing_config",return_value=cfg))
+        self.score=stack.enter_context(patch.object(r,"score",return_value={"p_avito":0.1}))
+        self.launch=stack.enter_context(patch.object(r,"launch_task"))
+
+    def exchange(self,text,timeout=2):
+        tasks=[]
+        def listen():
+            request=r.receive()
+            task=r.prepare_desktop(*request)
+            if task:
+                task()
+            tasks.append(task)
+        worker=threading.Thread(target=listen,daemon=True)
+        worker.start()
+        for _ in range(100):
+            if r.PIPE.exists():
+                break
+            time.sleep(.005)
+        time.sleep(.01)
+        try:
+            return r.submit_desktop(text,timeout)
+        finally:
+            worker.join(3)
+            self.assertEqual(len(tasks),1)
+            self.assertFalse(list(r.HOME.glob("reply-*")))
+
+    def test_private_question(self):
+        self.assertEqual(self.exchange("Как мне подключить API ключ моей подписки OpenCode Go к Codex на Mac?"),"here")
+        self.score.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_semantic_route_once(self):
+        self.assertEqual(self.exchange("Как сварить кофе?"),"here")
+        self.launch.assert_not_called()
+        self.score.reset_mock()
+        self.score.return_value={"p_avito":.95}
+        self.assertEqual(self.exchange("Сколько было просмотров?"),"queued")
+        self.score.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[0].project,"avito")
+
+    def test_conflicts_and_actions_never_fall_through(self):
+        for text in ["Авито и сайт","Авито","Исправь файл","Опубликуй текст","!resume Дальше","@ошибка Тест"]:
+            with self.subTest(text=text):
+                self.assertIn("@проект",self.exchange(text))
+        self.launch.assert_not_called()
+
+    def test_no_late_launch(self):
+        def slow(*args):
+            time.sleep(.2)
+            return {"p_avito":.95}
+        self.score.side_effect=slow
+        with self.assertRaisesRegex(Stop,"вовремя"):
+            self.exchange("Авито",timeout=.1)
+        self.launch.assert_not_called()
+
+    def test_remote_errors_are_private(self):
+        self.score.side_effect=Stop("Jev не ответил. secret")
+        decision=self.exchange("Авито")
+        self.assertIn("Jev",decision)
+        self.assertNotIn("secret",decision)
+        self.launch.assert_not_called()
+
+    def test_write_revoked_while_waiting(self):
+        project=self.cfg["projects"]["avito"]
+        project["write"]=True
+        decision,_,task=r.desktop_decision("!local @avito Обнови файл")
+        self.assertEqual(decision,"queued")
+        self.cfg["projects"]["avito"]=dict(project,write=False)
+        with self.assertRaisesRegex(Stop,"права изменились"):
+            task()
+        self.launch.assert_not_called()
+
+    def test_no_passthrough_for_inbox_or_cli(self):
+        with self.assertRaisesRegex(Stop,"Нет однозначного проекта"):
+            r.route("Как подключить API ключ?",self.cfg)
+        self.score.assert_not_called()
 
 if __name__=="__main__":
     unittest.main()

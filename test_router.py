@@ -248,7 +248,7 @@ class Routing(unittest.TestCase):
             program=path/"codex"
             program.write_text(FAKE)
             program.chmod(0o700)
-            with patch.dict(os.environ,{"PATH":tmp+os.pathsep+os.environ["PATH"],"OPENCODE_API_KEY":"must-not-leak"}),patch.object(router,"HISTORY",path/"threads.json"),patch("router.config",return_value=self.cfg),patch("router.dialog",side_effect=AssertionError),patch("router.score",return_value={"p_site":.99}) as scorer,patch("router.open_url") as url:
+            with patch.dict(os.environ,{"PATH":tmp+os.pathsep+os.environ["PATH"],"OPENCODE_API_KEY":"must-not-leak"}),patch.object(router,"HISTORY",path/"threads.json"),patch("router.config",return_value=self.cfg),patch("router.confirm_approval",side_effect=[True,False,False,True]) as confirm,patch("router.score",return_value={"p_site":.99}) as scorer,patch("router.open_url") as url:
                 self.cfg["projects"]["site"]["path"]=str(path)
                 router.run_task("Проверь SEO сайта")
                 router.run_task("Исправь SEO сайта с тестами")
@@ -260,8 +260,18 @@ class Routing(unittest.TestCase):
                 self.assertEqual([x.get("method") for x in calls if x.get("method") in ("thread/start","thread/resume")],["thread/start","thread/resume"])
                 turns=[x["params"] for x in calls if x.get("method")=="turn/start"]
                 self.assertEqual([(t["effort"],t["sandboxPolicy"]["type"]) for t in turns],[("medium","readOnly"),("high","workspaceWrite")])
-                self.assertTrue(all(not t["sandboxPolicy"]["networkAccess"] and t["approvalPolicy"]=="never" for t in turns))
-                self.assertEqual(sum(m.get("result",{}).get("decision")=="decline" for m in calls),2)
+                self.assertTrue(all(not t["sandboxPolicy"]["networkAccess"] for t in turns))
+                for x in calls:
+                    if x.get("method") in ("thread/start","thread/resume","turn/start"):
+                        self.assertEqual(x["params"]["approvalPolicy"],"on-request")
+                        self.assertEqual(x["params"]["approvalsReviewer"],"user")
+                self.assertEqual(confirm.call_count,4)
+                self.assertEqual(confirm.call_args_list[0].args[0],path)
+                self.assertIn("api.example.org",confirm.call_args_list[0].args[2])
+                self.assertEqual([x["result"] for x in calls if "result" in x],[
+                    {"decision":"decline"},{"decision":"accept"},{"permissions":{},"scope":"turn"},
+                    {"decision":"decline"},{"decision":"decline"},
+                    {"permissions":{"network":{"enabled":True}},"scope":"turn"}])
 
 FAKE='''#!/usr/bin/env python3
 import sys,json,os
@@ -283,11 +293,16 @@ for line in sys.stdin:
         r={"thread":thread}
     if m in ("thread/start","thread/resume"):
         p=x["params"]
-        r={"thread":thread,"cwd":os.getcwd(),"model":p["model"],"approvalPolicy":p["approvalPolicy"],"sandbox":{"type":"readOnly" if p["sandbox"]=="read-only" else "workspaceWrite"}}
+        r={"thread":thread,"cwd":os.getcwd(),"model":p["model"],"approvalPolicy":p["approvalPolicy"],"approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":"readOnly" if p["sandbox"]=="read-only" else "workspaceWrite"}}
     if m=="turn/start":
         r={"turn":{"id":"turn_1"}}
-        send({"method":"item/fileChange/requestApproval","id":47,"params":{}})
+        context={"threadId":"test_123","turnId":"turn_1","itemId":"item"}
+        send({"method":"item/fileChange/requestApproval","id":47,"params":context})
+        send({"method":"item/commandExecution/requestApproval","id":48,"params":dict(context,command="curl https://api.example.org")})
+        send({"id":x["id"],"result":r})
+        send({"method":"item/permissions/requestApproval","id":49,"params":dict(context,permissions={"network":{"enabled":True}})})
         send({"method":"turn/completed","params":{"threadId":"test_123","turn":{"id":"turn_1","status":"completed"}}})
+        continue
     send({"id":x["id"],"result":r})
 '''
 

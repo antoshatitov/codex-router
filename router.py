@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+from functools import partial
 import getpass
 import queue
 import threading
@@ -18,9 +19,9 @@ import sys
 import tempfile
 import time
 
-from bridge import Codex,chat_link,checked_id,draft_link,safe_print,score
+from bridge import Codex,ChatSettingsMismatch,QueueUnconfirmed,chat_link,checked_id,draft_link,safe_print,score
 from discovery import discover
-from policy import Stop,classify,select_model,choose_chat,parse
+from policy import Stop,RouteError,classify,select_model,choose_chat,parse
 
 ROOT=Path(__file__).resolve().parent
 INBOX=ROOT/"Inbox"
@@ -58,6 +59,19 @@ def dialog(text,buttons=("Отмена","Далее"),kind="dialog",rows=None):
         raise Stop("Не удалось открыть окно macOS. "+safe_print(r.stderr)[:200])
     return r.stdout.rstrip("\r\n")
 
+def confirm_approval(path,warning,details):
+    # Keep command text off the command line and out of background diagnostics.
+    if sys.platform!="darwin":
+        return False
+    data={"project":str(path),"warning":warning,"details":details}
+    try:
+        result=subprocess.run(["/usr/bin/osascript","-l","JavaScript",str(ROOT/"approval.js")],
+            input=json.dumps(data,ensure_ascii=False),capture_output=True,encoding="utf-8",
+            env=child_env(),timeout=120)
+    except (OSError,subprocess.TimeoutExpired,UnicodeError):
+        return False
+    return result.returncode==0 and result.stdout.strip()=="accept"
+
 def alert(text):
     print(safe_print(text),flush=True)
     if os.environ.get("CODEX_ROUTER_BACKGROUND")=="1":
@@ -66,6 +80,8 @@ def alert(text):
             message="Проект не определён. В новом чате укажите точное название проекта или @код."
         elif text.startswith("Router • В этой папке отключена запись"):
             message="Проект доступен только для чтения. Для анализа начните новый чат с !read."
+        elif text.startswith("Router • Проверьте очередь"):
+            message="Проверьте очередь и ответ в открытом чате перед повтором."
         subprocess.run(["/usr/bin/osascript","-e",
             'display notification "'+message+'" with title "Codex Router"'],
             env=child_env(),check=False)
@@ -159,7 +175,7 @@ def preview(text,cfg):
        profile.get("model") or profile["family"],profile["effort"],plan.mode,
        "планируется Jev" if plan.jev else "без Jev",plan.note)).rstrip(" ·")
 
-def route(text,cfg):
+def route(text,cfg,*,desktop=False):
     """Classify once. Only validated labels and scores affect execution."""
     plan=classify(text,cfg)
     if plan.jev:
@@ -168,13 +184,15 @@ def route(text,cfg):
             raise Stop("Пустой ответ Jev. Запуск отменён.")
         plan=classify(text,cfg,scores)
     if not plan.project:
-        raise Stop("Нет однозначного проекта. Укажите @проект из списка python3 router.py projects.")
+        if desktop and plan.general:
+            return None
+        raise RouteError("Нет однозначного проекта. Укажите @проект из списка python3 router.py projects.")
     if plan.blocked_write:
-        raise Stop("В этой папке отключена запись. Файлы не изменены. Для анализа используйте !read.")
+        raise RouteError("В этой папке отключена запись. Файлы не изменены. Для анализа используйте !read.")
     if plan.mode=="workspace-write" and not (plan.strong or plan.targeted):
-        raise Stop("Недостаточно данных для автоматической записи. Укажите @"+plan.project+" или запросите !read.")
+        raise RouteError("Недостаточно данных для автоматической записи. Укажите @"+plan.project+" или запросите !read.")
     if plan.mode=="draft" and "!draft" not in parse(text,cfg)[3]:
-        raise Stop("Возможное внешнее или необратимое действие. Автозапуск остановлен. Для черновика добавьте !draft.")
+        raise RouteError("Возможное внешнее или необратимое действие. Автозапуск остановлен. Для черновика добавьте !draft.")
     return plan
 
 def background_status(stage):
@@ -188,7 +206,9 @@ def run_task(text,cfg=None):
     background_status("routing")
     if cfg is None:
         cfg=routing_config()
-    plan=route(text,cfg)
+    return launch_task(route(text,cfg),cfg)
+
+def launch_task(plan,cfg):
     background_status("project")
     p=cfg["projects"][plan.project]
     path=path_for(p)
@@ -198,20 +218,38 @@ def run_task(text,cfg=None):
     tid=choose_chat(plan,p,history,path)
     model_info=cfg["profiles"][plan.level]
     background_status("codex")
-    with Codex(path) as server:
+    opened=False
+    def show_queue(chat):
+        nonlocal opened
+        background_status("chat-queued")
+        open_url(chat_link(chat))
+        opened=True
+    with Codex(path,confirm=partial(confirm_approval,path),on_queued=show_queue) as server:
         model,effort=select_model(model_info,server.models())
         print("Автозапуск •",p["label"],model,effort,plan.mode,plan.source,
               "продолжение" if tid else "новый чат",flush=True)
         if path_for(p)!=path:
             raise Stop("Путь к проекту изменился.")
         background_status("launch")
-        new_id=server.launch(plan,model,effort,tid,project_id=p.get("project_id"))
+        try:
+            new_id=server.launch(plan,model,effort,tid,project_id=p.get("project_id"))
+        except ChatSettingsMismatch:
+            background_status("chat-settings")
+            open_url(chat_link(tid))
+            choice=dialog("Права открытого чата отличаются или их не удалось проверить. "
+                          "Задача не отправлена. Проверьте настройки в чате перед ручной отправкой.\n"
+                          +str(path)+" • "+plan.mode+"\nСкопировать текст задачи в буфер обмена?",
+                          ("Скопировать","Отмена"))
+            if choice=="Скопировать":
+                subprocess.run(["/usr/bin/pbcopy"],input=plan.prompt.encode(),env=child_env(),check=True)
+            raise
     if plan.topic:
         history[plan.project+"/"+plan.topic]={"id":new_id,"cwd":str(path),"time":time.time()}
         save(HISTORY,history)
-    print("Ход завершён. Открываю локальный чат • "+chat_link(new_id),flush=True)
-    background_status("open")
-    open_url(chat_link(new_id))
+    print("Ход завершён • "+chat_link(new_id),flush=True)
+    if not opened:
+        background_status("open")
+        open_url(chat_link(new_id))
 
 @contextlib.contextmanager
 def lock():
@@ -268,6 +306,77 @@ def submit(data):
         finally:
             os.close(fd)
 
+def submit_desktop(text,timeout=5):
+    """Wait for a routing decision within the seven-second desktop hook budget."""
+    deadline=time.monotonic()+timeout
+    with tempfile.TemporaryDirectory(dir=HOME,prefix="reply-") as directory:
+        path=Path(directory)/"decision"
+        os.mkfifo(path,0o600)
+        fd=os.open(path,os.O_RDWR|os.O_NONBLOCK|os.O_NOFOLLOW)
+        try:
+            # An old serve only accepts "prompt", so it cannot launch this task.
+            data=json.dumps({"desktop":text,"reply":path.parent.name},ensure_ascii=False).encode()
+            if len(data)>MAX or not submit(data):
+                raise Stop("Router недоступен или очередь заполнена. Проверьте serve.")
+            if not select.select([fd],[],[],max(0,deadline-time.monotonic()))[0]:
+                raise Stop("Router не подтвердил выбор проекта вовремя. Проверьте статус перед повтором.")
+            return os.read(fd,512).decode("utf-8")
+        finally:
+            os.close(fd)
+
+def launch_prepared(plan,project):
+    # Permissions and folder identity can change while another task is running.
+    cfg=routing_config()
+    current=cfg["projects"].get(plan.project)
+    if not current or any(current.get(k)!=project.get(k) for k in ("path","identity","project_id","write")):
+        raise Stop("Проект или права изменились после выбора. Запуск отменён.")
+    launch_task(plan,cfg)
+
+def desktop_decision(text):
+    """Return a safe hook response, a diagnostic category and an optional job."""
+    try:
+        cfg=routing_config()
+        plan=route(text,cfg,desktop=True)
+        if plan is None:
+            return "here","in-chat",None
+        project=cfg["projects"][plan.project]
+        path_for(project)
+        return "queued","queued",partial(launch_prepared,plan,project)
+    except RouteError as exc:
+        status="stopped"
+        if str(exc).startswith("Нет однозначного проекта"):
+            status="ambiguous"
+        elif str(exc).startswith("В этой папке отключена запись"):
+            status="read-only"
+        return str(exc),status,None
+    except Stop as exc:
+        if str(exc).startswith(("Jev ","OpenCode Go ")):
+            return "Jev недоступен. В новом чате укажите !local и @проект.","jev",None
+        return "Не удалось проверить проект. Проверьте python3 router.py projects.","stopped",None
+    except Exception:
+        return "Ошибка проверки проекта. Проверьте фоновый Router.","stopped",None
+
+def prepare_desktop(text,reply,idle=True):
+    """Queue only after writing the decision to the still connected hook."""
+    path=HOME/reply/"decision"
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        try:
+            meta=os.fstat(fd)
+            if not stat.S_ISFIFO(meta.st_mode) or meta.st_uid!=os.getuid():
+                return
+            decision,stage,task=desktop_decision(text)
+            data=decision.encode("utf-8")
+            if len(data)<=512 and os.write(fd,data)==len(data):
+                if idle:
+                    background_status(stage)
+                return task
+        finally:
+            os.close(fd)
+    except OSError:
+        # A timed-out or closed hook has no reader. Do not start a late duplicate.
+        return None
+
 def hook():
     reason="Router недоступен или занят. Проверьте действие serve и чат перед повтором."
     try:
@@ -292,7 +401,11 @@ def receive():
             if not data.endswith(b"\n") or len(data)>MAX+1:
                 return None
             try:
-                value=json.loads(data)["prompt"]
+                msg=json.loads(data)
+                if (isinstance(msg,dict) and isinstance(msg.get("desktop"),str)
+                    and isinstance(msg.get("reply"),str) and re.fullmatch(r"reply-[a-z0-9_]+",msg["reply"])):
+                    return msg["desktop"],msg["reply"]
+                value=msg["prompt"]
                 return value if isinstance(value,str) else None
             except (ValueError,TypeError,KeyError):
                 return None
@@ -316,9 +429,13 @@ def intake(tasks,slots):
     try:
         while True:
             slots.acquire()
-            text=receive()
-            if text:
-                tasks.put(text)
+            request=receive()
+            if isinstance(request,tuple):
+                task=prepare_desktop(*request,idle=not tasks.unfinished_tasks)
+            else:
+                task=partial(run_task,request) if request else None
+            if task:
+                tasks.put(task)
             else:
                 slots.release()
     except Exception as exc:
@@ -335,12 +452,17 @@ def serve():
     print("Router ожидает задачи. Задачи выполняются последовательно. Ctrl+C остановит обработку и очистит очередь.",flush=True)
     try:
         while True:
-            text=tasks.get()
-            if isinstance(text,Exception):
-                raise Stop("Канал Inbox недоступен. Перезапустите serve.") from text
+            task=tasks.get()
+            if isinstance(task,Exception):
+                raise Stop("Канал Inbox недоступен. Перезапустите serve.") from task
             try:
-                run_task(text)
+                task()
                 background_status("completed")
+            except ChatSettingsMismatch as exc:
+                print(str(exc),flush=True)
+            except QueueUnconfirmed as exc:
+                background_status("chat-unconfirmed")
+                alert("Router • "+str(exc))
             except Exception as e:
                 # Only record fixed diagnostic categories, never server replies or tasks.
                 if isinstance(e,Stop):
@@ -353,6 +475,7 @@ def serve():
                         background_status("jev"+(" "+code.group(1) if code else ""))
                 alert("Router • "+safe_print(e)[:500])
             finally:
+                tasks.task_done()
                 slots.release()
     finally:
         if PIPE.exists() and stat.S_ISFIFO(PIPE.lstat().st_mode):

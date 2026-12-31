@@ -20,6 +20,9 @@ EASY = re.compile(r"сократи|переименуй|опечатк|пере�
 class Stop(Exception):
     pass
 
+class RouteError(Stop):
+    """Local validation message safe to show in the source chat."""
+
 @dataclass
 class Plan:
     prompt: str
@@ -36,6 +39,7 @@ class Plan:
     targeted: bool = False
     note: str = ""
     blocked_write: bool = False
+    general: bool = False
 
 GENERIC = set("""проект проекта проекты project projects папка файлы файл новый новая новое
 локальный рабочий мой моя для про приложение работа сайт анализ проверь проверить
@@ -97,26 +101,26 @@ def parse(text, cfg):
                 code = normalized
         if token.startswith("@") and code in cfg["projects"]:
             if project:
-                raise Stop("Укажите один проект.")
+                raise RouteError("Укажите один проект.")
             project = code
         elif token.startswith("#") and project and re.fullmatch(r"#[a-z0-9_-]+",token):
             topic = token[1:]
         elif token.startswith("!"):
             if token not in {"!new","!resume","!read","!edit","!quick","!normal","!deep","!draft","!jev","!local"}:
-                raise Stop("Неизвестный флаг. Используйте !new, !resume, !read, !edit, !quick, !normal, !deep, !draft, !jev или !local.")
+                raise RouteError("Неизвестный флаг. Используйте !new, !resume, !read, !edit, !quick, !normal, !deep, !draft, !jev или !local.")
             flags.add(token)
         else:
             break
         rest = rest[len(token):].strip()
     if not rest or len(rest)>24000 or "\0" in rest:
-        raise Stop("Нужен текст от 1 до 24 000 символов без NUL.")
+        raise RouteError("Нужен текст от 1 до 24 000 символов без NUL.")
     for group in ({"!new","!resume"},{"!edit","!read","!draft"},{"!quick","!normal","!deep"},{"!local","!jev"}):
         if len(group & flags)>1:
-            raise Stop("Противоречивые флаги.")
+            raise RouteError("Противоречивые флаги.")
     if re.match(r"^@[\w-]+(?:\s|$)",rest):
-        raise Stop("Неизвестный @проект. Проверьте список python3 router.py projects.")
+        raise RouteError("Неизвестный @проект. Проверьте список python3 router.py projects.")
     if topic and topic not in cfg["projects"][project]["topics"]:
-        raise Stop("Нет такой темы в настройках проекта.")
+        raise RouteError("Нет такой темы в настройках проекта.")
     return rest, project, topic, flags
 
 def visible_to_jev(p, cfg):
@@ -191,10 +195,11 @@ def classify(text,cfg,scores=None,choice=None):
         if money and pick=="money" and "ledger" in p["topics"]:
             topics=["ledger"]
         plan.topic=topic or (topics[0] if len(topics)==1 else "")
+    editing = ("!edit" in flags or EDIT.search(s) or money) and "!read" not in flags and not NO_WRITE.search(s)
     if "!draft" in flags or RISK.search(s):
         plan.mode="draft"
         plan.note="Только черновик. Проверьте цель, права и инструменты перед отправкой."
-    elif ("!edit" in flags or EDIT.search(s) or money) and "!read" not in flags and not NO_WRITE.search(s):
+    elif editing:
         if not pick:
             plan.note="Режим зависит от выбранного проекта."
         elif projects[pick]["write"] is True:
@@ -202,6 +207,9 @@ def classify(text,cfg,scores=None,choice=None):
         else:
             plan.blocked_write=True
             plan.note="Запись отключена для этой папки."
+    # Only ordinary questions may continue in the original desktop chat.
+    # A conflict, explicit instruction or action still needs a safe project.
+    plan.general = not (pick or hits or flags or financial or editing or plan.mode=="draft")
     return plan
 
 def select_model(profile,models):
