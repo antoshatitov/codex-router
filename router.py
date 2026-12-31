@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from bridge import Codex,chat_link,checked_id,draft_link,safe_print,score
+from discovery import discover
 from policy import Stop,classify,select_model,choose_chat,parse
 
 ROOT=Path(__file__).resolve().parent
@@ -59,6 +60,15 @@ def dialog(text,buttons=("Отмена","Далее"),kind="dialog",rows=None):
 
 def alert(text):
     print(safe_print(text),flush=True)
+    if os.environ.get("CODEX_ROUTER_BACKGROUND")=="1":
+        message="Не удалось выполнить задачу. Проверьте проект и доступ к OpenCode Go."
+        if text.startswith("Router • Нет однозначного проекта"):
+            message="Проект не определён. В новом чате укажите точное название проекта или @код."
+        elif text.startswith("Router • В этой папке отключена запись"):
+            message="Проект доступен только для чтения. Для анализа начните новый чат с !read."
+        subprocess.run(["/usr/bin/osascript","-e",
+            'display notification "'+message+'" with title "Codex Router"'],
+            env=child_env(),check=False)
 
 def open_url(url):
     if sys.platform!="darwin":
@@ -73,10 +83,35 @@ def path_for(p):
     if not raw.is_absolute() or not raw.is_dir() or raw.is_symlink():
         raise Stop("Нужна существующая абсолютная папка проекта без символьной ссылки.")
     path=raw.resolve()
+    if p.get("discovered"):
+        meta=path.stat()
+        if (path!=raw or (path/".router-ignore").exists() or meta.st_uid!=os.getuid()
+            or meta.st_mode & stat.S_IWOTH or p.get("identity")!=(meta.st_dev,meta.st_ino)):
+            raise Stop("Автоматически найденная папка больше недоступна.")
     if (path==Path.home() or path==Path("/") or path==ROOT or ROOT in path.parents
         or path in ROOT.parents or HOME==path or HOME in path.parents or path in HOME.parents):
         raise Stop("Выберите отдельную рабочую папку вне Router и его настроек.")
     return path
+
+def routing_config():
+    cfg=config()
+    if cfg.get("auto_discover") is not True:
+        return cfg
+    with Codex(ROOT) as server:
+        try:
+            records=server.projects()
+        except Stop as exc:
+            if not str(exc).startswith("project/list •"):
+                raise
+            print("Список Codex недоступен. Использую локальные папки.",file=sys.stderr)
+            records=[]
+    excluded=[HOME,Path(os.environ.get("CODEX_HOME") or Path.home()/".codex").expanduser()]
+    desktop=HOME/"desktop.json"
+    if desktop.is_file():
+        base=(load(desktop).get("rule") or {}).get("base")
+        if base:
+            excluded.append(Path(base))
+    return discover(cfg,records,ROOT,excluded,path_for)
 
 def setup():
     cfg=load(CFG if CFG.exists() else EXAMPLE)
@@ -133,7 +168,7 @@ def route(text,cfg):
             raise Stop("Пустой ответ Jev. Запуск отменён.")
         plan=classify(text,cfg,scores)
     if not plan.project:
-        raise Stop("Нет однозначного проекта. Повторите с @site, @avito, @money, @docs или @blender.")
+        raise Stop("Нет однозначного проекта. Укажите @проект из списка python3 router.py projects.")
     if plan.blocked_write:
         raise Stop("В этой папке отключена запись. Файлы не изменены. Для анализа используйте !read.")
     if plan.mode=="workspace-write" and not (plan.strong or plan.targeted):
@@ -142,9 +177,19 @@ def route(text,cfg):
         raise Stop("Возможное внешнее или необратимое действие. Автозапуск остановлен. Для черновика добавьте !draft.")
     return plan
 
-def run_task(text):
-    cfg=config()
+def background_status(stage):
+    if os.environ.get("CODEX_ROUTER_BACKGROUND")=="1":
+        try:
+            save(HOME/"last-task.json",{"stage":stage,"time":time.time()})
+        except OSError:
+            pass
+
+def run_task(text,cfg=None):
+    background_status("routing")
+    if cfg is None:
+        cfg=routing_config()
     plan=route(text,cfg)
+    background_status("project")
     p=cfg["projects"][plan.project]
     path=path_for(p)
     if plan.mode=="draft":
@@ -152,17 +197,20 @@ def run_task(text):
     history=load(HISTORY) if HISTORY.exists() else {}
     tid=choose_chat(plan,p,history,path)
     model_info=cfg["profiles"][plan.level]
+    background_status("codex")
     with Codex(path) as server:
         model,effort=select_model(model_info,server.models())
         print("Автозапуск •",p["label"],model,effort,plan.mode,plan.source,
               "продолжение" if tid else "новый чат",flush=True)
         if path_for(p)!=path:
             raise Stop("Путь к проекту изменился.")
-        new_id=server.launch(plan,model,effort,tid)
+        background_status("launch")
+        new_id=server.launch(plan,model,effort,tid,project_id=p.get("project_id"))
     if plan.topic:
         history[plan.project+"/"+plan.topic]={"id":new_id,"cwd":str(path),"time":time.time()}
         save(HISTORY,history)
     print("Ход завершён. Открываю локальный чат • "+chat_link(new_id),flush=True)
+    background_status("open")
     open_url(chat_link(new_id))
 
 @contextlib.contextmanager
@@ -251,6 +299,12 @@ def receive():
     finally:
         PIPE.unlink(missing_ok=True)
 
+def read_agent_key():
+    key=sys.stdin.buffer.read(1025)
+    if not re.fullmatch(rb"[!-~]{1,1024}",key):
+        raise Stop("Не удалось получить ключ из связки ключей.")
+    os.environ["OPENCODE_API_KEY"]=key.decode("ascii")
+
 def ensure_key():
     if not os.environ.get("OPENCODE_API_KEY","").strip() and sys.stdin.isatty():
         os.environ["OPENCODE_API_KEY"]=getpass.getpass("Ключ OpenCode Go на время сеанса (ввод скрыт) • ").strip()
@@ -286,7 +340,17 @@ def serve():
                 raise Stop("Канал Inbox недоступен. Перезапустите serve.") from text
             try:
                 run_task(text)
+                background_status("completed")
             except Exception as e:
+                # Only record fixed diagnostic categories, never server replies or tasks.
+                if isinstance(e,Stop):
+                    if str(e).startswith("Нет однозначного проекта"):
+                        background_status("ambiguous")
+                    elif str(e).startswith("В этой папке отключена запись"):
+                        background_status("read-only")
+                    elif str(e).startswith(("Jev ","OpenCode Go ")):
+                        code=re.search(r"HTTP (\d{3})",str(e))
+                        background_status("jev"+(" "+code.group(1) if code else ""))
                 alert("Router • "+safe_print(e)[:500])
             finally:
                 slots.release()
@@ -296,7 +360,7 @@ def serve():
 
 def main():
     parser=argparse.ArgumentParser(description="Codex Router для macOS")
-    parser.add_argument("command",choices=["setup","new","models","demo","preview","check","ask","serve","hook","bind"])
+    parser.add_argument("command",choices=["setup","new","models","projects","demo","preview","check","ask","serve","hook","bind"])
     parser.add_argument("args",nargs="*")
     a=parser.parse_args()
     if a.command=="hook":
@@ -311,8 +375,14 @@ def main():
                      "Создай 3D-модель дома по чертежам","Сравни договоры ИЖС","Обнови сайт и объявления Авито","Опубликуй сайт"]:
             print(text,"\n  ",preview(text,load(EXAMPLE)))
         return
+    if a.command=="projects":
+        for key,p in routing_config()["projects"].items():
+            if p.get("path"):
+                print("@"+key,p["label"],"Codex" if p.get("project_id") else "папка",
+                      "чтение и запись" if p["write"] else "чтение",p["path"],sep=" · ")
+        return
     if a.command=="preview":
-        return print(preview(" ".join(a.args) or sys.stdin.read(),load(CFG if CFG.exists() else EXAMPLE)))
+        return print(preview(" ".join(a.args) or sys.stdin.read(),routing_config() if CFG.exists() else load(EXAMPLE)))
     if a.command=="models":
         with Codex(ROOT) as server:
             models=server.models()
@@ -336,6 +406,8 @@ def main():
             print("Jev •",result.project,result.level,result.mode,"• задача не запускалась")
             return
         if a.command=="serve":
+            if a.args==["keychain"]:
+                read_agent_key()
             return serve()
         if a.command=="bind":
             if len(a.args)!=3:
@@ -343,9 +415,10 @@ def main():
             return bind(*a.args)
         text=sys.stdin.read() if a.args==["-"] else (" ".join(a.args) or dialog("Напишите или продиктуйте задачу",kind="input"))
         if text.strip():
-            if classify(text,config()).jev:
+            cfg=routing_config()
+            if classify(text,cfg).jev:
                 ensure_key()
-            run_task(text)
+            run_task(text,cfg)
 
 if __name__=="__main__":
     try:

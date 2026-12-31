@@ -1,6 +1,7 @@
 """Pure routing decisions. No OS commands, file access or API calls."""
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 
 def norm(s):
@@ -36,15 +37,68 @@ class Plan:
     note: str = ""
     blocked_write: bool = False
 
+GENERIC = set("""проект проекта проекты project projects папка файлы файл новый новая новое
+локальный рабочий мой моя для про приложение работа сайт анализ проверь проверить
+данные данных пример версия установка запуск задачи задача документация описание
+readme about this that with from your setup install installation usage getting started
+test tests demo main index config docs src app code new codex package json""".split())
+
+
+def words(text):
+    text = re.sub(r"(?<=[a-zа-яё])(?=[A-ZА-ЯЁ])", " ", text)
+    return re.findall(r"[^\W_]+", norm(unicodedata.normalize("NFC", text)))
+
+
+def terms(tokens):
+    # Allow common Russian case endings without matching arbitrary word prefixes.
+    out = set()
+    for word in tokens:
+        if len(word) < 4 or len(word) > 40 or word in GENERIC or word.isnumeric():
+            continue
+        if re.fullmatch("[а-я]+", word):
+            stem = re.sub(r"(ами|ями|ого|ему|ому|ыми|ими|ах|ях|ов|ев|ам|ям|ом|ем|ой|ая|ый|ые|ую|ий|а|я|ы|и|у|е|о|ю|ь)$", "", word)
+            if len(stem) >= 4:
+                word = stem
+        out.add(word)
+    return out
+
+
+def local_matches(prompt, projects):
+    """Choose the strongest tier, preserving ties for the caller to reject."""
+    tokens = words(prompt)
+    phrase = " " + " ".join(tokens) + " "
+    query = terms(tokens)
+    ranked = {}
+    for key, p in projects.items():
+        if not p.get("discovered"):
+            continue
+        if any(len(name) >= 2 and " "+name+" " in phrase for name in p["aliases"]):
+            ranked[key] = (4,0)
+        elif query & p["title_terms"]:
+            ranked[key] = (3,len(query & p["title_terms"]))
+        elif len(query & p["hints"]) >= 2:
+            ranked[key] = (2,len(query & p["hints"]))
+        elif any(w == k or (len(k) >= 4 and w.startswith(k))
+                 for keys in p["domain_terms"] for w in tokens for k in keys):
+            ranked[key] = (1,0)
+    best = max(ranked.values(), default=(0,0))
+    return [k for k, rank in ranked.items() if rank == best], best[0]
+
+
 def parse(text, cfg):
     rest = text.strip()
     flags, project, topic = set(), "", ""
     while rest:
         token = rest.split(maxsplit=1)[0]
-        if token.startswith("@") and token[1:] in cfg["projects"]:
+        code = token[1:]
+        if token.startswith("@") and code not in cfg["projects"]:
+            normalized = "_".join(words(code))
+            if cfg["projects"].get(normalized,{}).get("discovered"):
+                code = normalized
+        if token.startswith("@") and code in cfg["projects"]:
             if project:
                 raise Stop("Укажите один проект.")
-            project = token[1:]
+            project = code
         elif token.startswith("#") and project and re.fullmatch(r"#[a-z0-9_-]+",token):
             topic = token[1:]
         elif token.startswith("!"):
@@ -59,19 +113,33 @@ def parse(text, cfg):
     for group in ({"!new","!resume"},{"!edit","!read","!draft"},{"!quick","!normal","!deep"},{"!local","!jev"}):
         if len(group & flags)>1:
             raise Stop("Противоречивые флаги.")
-    if re.match(r"^@[a-zA-Z0-9_-]+(?:\s|$)",rest):
-        raise Stop("Неизвестный @проект. Проверьте projects.json.")
+    if re.match(r"^@[\w-]+(?:\s|$)",rest):
+        raise Stop("Неизвестный @проект. Проверьте список python3 router.py projects.")
     if topic and topic not in cfg["projects"][project]["topics"]:
         raise Stop("Нет такой темы в настройках проекта.")
     return rest, project, topic, flags
+
+def visible_to_jev(p, cfg):
+    return not p.get("local_only") and (cfg.get("send_private_to_jev") is True or not p["private"])
 
 def classify(text,cfg,scores=None,choice=None):
     prompt,explicit,topic,flags = parse(text,cfg)
     s = norm(prompt)
     projects = cfg["projects"]
-    hits = [k for k,p in projects.items() if matches(s,p["keywords"])]
-    money = bool(MONEY.search(s) or s.startswith(("запиши расход", "добавь расход", "запиши трату"))) and "money" in projects
+    discovered, rank = local_matches(prompt,projects)
+    remaining = s
+    if rank == 4 and len(discovered)==1:
+        # A specific title like "Авито Саратов" may contain a generic keyword.
+        remaining = " " + " ".join(words(prompt)) + " "
+        for alias in sorted(projects[discovered[0]]["aliases"],key=len,reverse=True):
+            remaining = remaining.replace(" "+alias+" "," ")
+    hits = [k for k,p in projects.items() if matches(remaining,p["keywords"])]
+    hits.extend(discovered)
+    financial = bool(MONEY.search(s) or s.startswith(("запиши расход", "добавь расход", "запиши трату")))
+    money = financial and "money" in projects
     pick = explicit or ("money" if money else hits[0] if len(hits)==1 else "")
+    if financial and not money and not explicit and pick and not projects[pick]["private"]:
+        pick = ""
     if choice:
         if choice not in projects:
             raise Stop("Неизвестный проект.")
@@ -79,17 +147,27 @@ def classify(text,cfg,scores=None,choice=None):
     plan=Plan(prompt,project=pick,new="!new" in flags,resume="!resume" in flags)
     if explicit or choice:
         plan.source="ручной выбор"
-    plan.private = bool(money or PRIVATE.search(s) or any(projects[k]["private"] for k in hits+[pick] if k))
+    plan.private = bool(financial or PRIVATE.search(s) or matches(s,cfg.get("private_terms",[]))
+                        or any(projects[k]["private"] for k in hits+[pick] if k))
     include_private = cfg.get("send_private_to_jev") is True
-    plan.jev = "!local" not in flags and (include_private or not plan.private)
+    # Direct name matches and private metadata never need a remote project lookup.
+    local = rank >= 2 or any(projects[k].get("local_only") for k in hits+[pick] if k)
+    plan.jev = not local and "!local" not in flags and (include_private or not plan.private)
     plan.targeted = bool(explicit)
+    # A unique full project name can identify the destination locally.
+    # Partial matches and file/README hints alone never authorize writes.
+    if (rank == 4 and len(hits) == 1 and pick in discovered
+            and "!local" not in flags and not plan.private):
+        phrase = " " + " ".join(words(prompt)) + " "
+        plan.strong = any(" "+name+" " in phrase and terms(name.split())
+                          for name in projects[pick]["aliases"])
     if not plan.jev:
         plan.note="Без Jev. Маршрут выбран локально."
     deep = bool(HARD.search(s) or len(prompt)>750)
     easy = (money or bool(EASY.search(s))) and len(prompt)<230
     if scores and plan.jev:
         ranked=sorted([(scores.get("p_"+k,0),k) for k,p in projects.items()
-                       if include_private or not p["private"]],reverse=True)
+                       if visible_to_jev(p,cfg)],reverse=True)
         if not (explicit or choice):
             top,k=ranked[0] if ranked else (0,"")
             gap=top-(ranked[1][0] if len(ranked)>1 else 0)

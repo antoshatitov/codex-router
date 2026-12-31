@@ -9,9 +9,10 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from policy import Stop
+from policy import Stop, visible_to_jev
 
 GO="https://opencode.ai/inference/go/systemone/v1/systemone"
 
@@ -21,7 +22,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def questions(cfg):
     q={"p_"+name:{"type":"noul","instructions":"Is this task primarily about this project? "+p["description"]}
-       for name,p in cfg["projects"].items() if cfg.get("send_private_to_jev") is True or not p["private"]}
+       for name,p in cfg["projects"].items() if visible_to_jev(p,cfg)}
     q["deep"]={"type":"noul","instructions":"Does this need complex multi-step reasoning, architecture or diagnosis?"}
     q["quick"]={"type":"noul","instructions":"Is this a simple short rewrite, classification or arithmetic task?"}
     return q
@@ -30,11 +31,28 @@ def score(prompt,cfg):
     key=os.environ.get("OPENCODE_API_KEY","").strip()
     if not key:
         raise Stop("Нет OPENCODE_API_KEY.")
-    q=questions(cfg)
-    if len(q)>10:
-        raise Stop("Для Jev оставьте до восьми проектов.")
+    questions_by_key=questions(cfg)
+    names=[k for k in questions_by_key if k.startswith("p_")]
+    scores={}
+    # Compare every candidate, even when the catalog exceeds one Jev request.
+    # Map generated project keys to opaque slots before sending the request.
+    for offset in range(0,max(1,len(names)),8):
+        batch=names[offset:offset+8]
+        slots={("slot_"+str(i) if cfg["projects"][k[2:]].get("discovered") else k):k
+               for i,k in enumerate(batch)}
+        if not offset:
+            slots.update(deep="deep",quick="quick")
+        answers=score_batch(prompt,key,{wire:questions_by_key[k] for wire,k in slots.items()})
+        scores.update({k:answers[wire] for wire,k in slots.items()})
+    return scores
+
+def score_batch(prompt,key,q):
     body=json.dumps({"model":"jev-1.16","state":prompt,"questions":q},ensure_ascii=False).encode()
-    req=urllib.request.Request(GO,data=body,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+    req=urllib.request.Request(GO,data=body,headers={
+        "Authorization":"Bearer "+key,
+        "Content-Type":"application/json",
+        "User-Agent":"Codex-Router/0.3",
+    })
     try:
         with urllib.request.build_opener(NoRedirect()).open(req,timeout=6) as r:
             answers=json.loads(r.read(65536))["answers"]
@@ -42,6 +60,9 @@ def score(prompt,cfg):
         if not all(type(v) in (float,int) and math.isfinite(v) and 0<=v<=1 for v in scores.values()):
             raise ValueError()
         return scores
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise Stop(f"OpenCode Go вернул HTTP {exc.code}. Автозапуск отменён.") from None
     except Exception as exc:
         raise Stop("Jev не ответил или формат ответа отличается. Автозапуск отменён.") from exc
 
@@ -117,7 +138,8 @@ class Codex:
              text=True,encoding="utf-8",cwd=self.path,env=env)
         threading.Thread(target=self.read_loop,daemon=True).start()
         try:
-            self.info=self.call("initialize",{"clientInfo":{"name":"local_codex_router","version":"0.3.0"}})
+            self.info=self.call("initialize",{"clientInfo":{"name":"local_codex_router","version":"0.3.0"},
+                                             "capabilities":{"experimentalApi":True}})
             self.send({"method":"initialized"})
             return self
         except BaseException:
@@ -178,29 +200,43 @@ class Codex:
             if msg.get("method") in ("turn/completed","item/completed"):
                 self.pending.append(msg)
 
-    def models(self):
-        params={"limit":80,"includeHidden":False}
-        models=[]
-        for _ in range(10):
-            page=self.call("model/list",params.copy())
-            models.extend(page["data"])
+    def pages(self,method,**params):
+        params["limit"]=80
+        rows=[]
+        seen=set()
+        while True:
+            page=self.call(method,params.copy())
+            rows.extend(page["data"])
             if not page.get("nextCursor"):
-                return models
+                return rows
+            if page["nextCursor"] in seen:
+                raise Stop("Повтор курсора в "+method)
             params["cursor"]=page["nextCursor"]
-        raise Stop("Слишком много страниц model/list.")
+            seen.add(params["cursor"])
+
+    def models(self):
+        return self.pages("model/list",includeHidden=False)
+
+    def projects(self):
+        return self.pages("project/list")
 
     def check(self,tid):
         info=self.call("thread/read",{"threadId":checked_id(tid),"includeTurns":False})["thread"]
         verify_thread(info,self.path,tid)
         return info
 
-    def launch(self,plan,model,effort,tid):
+    def launch(self,plan,model,effort,tid,project_id=None):
         if tid:
             self.check(tid)
         settings=setup_params(self.path,model,plan.mode,tid)
+        if project_id and not tid:
+            settings["projectId"]=project_id
         reply=self.call("thread/resume" if tid else "thread/start",settings)
         new_id=checked_id(reply["thread"]["id"])
         verify_thread(reply["thread"],self.path,tid or new_id)
+        assigned=reply["thread"].get("projectId")
+        if project_id and assigned!=project_id and (not tid or assigned is not None):
+            raise Stop("Сервер выбрал другой проект Codex. Сообщение не отправлено.")
         expected="readOnly" if plan.mode=="read-only" else "workspaceWrite"
         if (reply["model"]!=model or reply["sandbox"]["type"]!=expected
             or reply["approvalPolicy"]!="never" or Path(reply["cwd"]).resolve()!=self.path):

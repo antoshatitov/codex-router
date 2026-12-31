@@ -5,6 +5,7 @@
     "deep": {"family":"astra", "effort":"high"}
   },
   "send_private_to_jev": true,
+  "auto_discover_write": false,
   "projects": {
     "site": {
       "label":"Сайт", "path":"", "write":true, "private":false,

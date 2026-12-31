@@ -18,3 +18,14 @@ hooks*.json
 *.log
 *.key
 *.pem
+CodexRouterAgent
+local.codex-router.serve.plist
+last-task.json
+router.lock
+event.lock
+send.lock
+*.keychain*
+*.p12
+*.pfx
+*.sqlite*
+*.jsonl

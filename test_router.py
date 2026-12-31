@@ -80,8 +80,12 @@ class Routing(unittest.TestCase):
             req=build.return_value.open.call_args.args[0]
             self.assertEqual(json.loads(req.data)["state"],"SEO")
             self.assertEqual(req.full_url,bridge.GO)
+            self.assertTrue(req.get_header("User-agent").startswith("Codex-Router/"))
             stream.read.return_value='{"answers":{}}'
             with self.assertRaises(Stop):
+                bridge.score("SEO",self.cfg)
+            build.return_value.open.side_effect=bridge.urllib.error.HTTPError(bridge.GO,403,"Forbidden",{},io.BytesIO())
+            with self.assertRaisesRegex(Stop,"HTTP 403"):
                 bridge.score("SEO",self.cfg)
 
     def test_choices(self):
